@@ -1,7 +1,6 @@
 package ipgeo
 
 import (
-	"github.com/nxtrace/NTrace-core/util"
 	"io"
 	"net/http"
 	"strconv"
@@ -9,16 +8,19 @@ import (
 	"time"
 
 	"github.com/tidwall/gjson"
+
+	"github.com/nxtrace/NTrace-core/util"
 )
 
 func IPInfo(ip string, timeout time.Duration, _ string, _ bool) (*IPGeoData, error) {
 	url := token.BaseOrDefault("http://ipinfo.io/") + ip + "?token=" + token.ipinfo
-	client := &http.Client{
-		// 2 秒超时
-		Timeout: timeout,
+	client := util.NewSharedGeoHTTPClient(timeout)
+	req, cancel, err := newGeoRequest(http.MethodGet, url, timeout)
+	if err != nil {
+		return nil, err
 	}
-	resp, err := client.Get(url)
-	//resp, err := http.Get("https://ipinfo.io/" + ip + "?token=" + token.ipinfo)
+	defer cancel()
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

@@ -2,14 +2,15 @@ package printer
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"strings"
-
-	"github.com/nxtrace/NTrace-core/ipgeo"
-
-	"github.com/nxtrace/NTrace-core/trace"
 
 	"github.com/fatih/color"
 	"github.com/rodaine/table"
+
+	"github.com/nxtrace/NTrace-core/ipgeo"
+	"github.com/nxtrace/NTrace-core/trace"
 )
 
 type rowData struct {
@@ -24,7 +25,7 @@ type rowData struct {
 	Owner    string
 }
 
-func TracerouteTablePrinter(res *trace.Result) {
+func writeTracerouteTable(w io.Writer, res *trace.Result, clearScreen bool) {
 	// 初始化表格
 	tbl := New()
 	for _, hop := range res.Hops {
@@ -47,9 +48,15 @@ func TracerouteTablePrinter(res *trace.Result) {
 			}
 		}
 	}
-	fmt.Print("\033[H\033[2J")
+	if clearScreen {
+		_, _ = io.WriteString(w, "\033[H\033[2J")
+	}
 	// 打印表格
-	tbl.Print()
+	tbl.WithWriter(w).Print()
+}
+
+func TracerouteTablePrinter(res *trace.Result, clearScreen bool) {
+	writeTracerouteTable(os.Stdout, res, clearScreen)
 }
 
 func New() table.Table {
@@ -57,7 +64,7 @@ func New() table.Table {
 	headerFmt := color.New(color.FgGreen, color.Underline).SprintfFunc()
 	columnFmt := color.New(color.FgYellow).SprintfFunc()
 
-	tbl := table.New("Hop", "IP", "Lantency", "ASN", "Location", "Owner")
+	tbl := table.New("Hop", "IP", "Latency", "ASN", "Location", "Owner")
 	tbl.WithHeaderFormatter(headerFmt).WithFirstColumnFormatter(columnFmt)
 	return tbl
 }
@@ -69,14 +76,14 @@ func tableDataGenerator(h trace.Hop) *rowData {
 			IP:  "*",
 		}
 	} else {
-		lantency := fmt.Sprintf("%.2fms", h.RTT.Seconds()*1000)
+		latency := fmt.Sprintf("%.2fms", h.RTT.Seconds()*1000)
 		IP := h.Address.String()
 
 		if strings.HasPrefix(IP, "9.") {
 			return &rowData{
 				Hop:     fmt.Sprint(h.TTL),
 				IP:      IP,
-				Latency: lantency,
+				Latency: latency,
 				Country: "LAN Address",
 				Prov:    "",
 				Owner:   "",
@@ -85,7 +92,7 @@ func tableDataGenerator(h trace.Hop) *rowData {
 			return &rowData{
 				Hop:     fmt.Sprint(h.TTL),
 				IP:      IP,
-				Latency: lantency,
+				Latency: latency,
 				Country: "LAN Address",
 				Prov:    "",
 				Owner:   "",
@@ -100,10 +107,14 @@ func tableDataGenerator(h trace.Hop) *rowData {
 			h.Geo = &ipgeo.IPGeoData{}
 		}
 
+		if h.Geo.Owner == "" {
+			h.Geo.Owner = h.Geo.Isp
+		}
+
 		r := &rowData{
 			Hop:      fmt.Sprint(h.TTL),
 			IP:       IP,
-			Latency:  lantency,
+			Latency:  latency,
 			Asnumber: h.Geo.Asnumber,
 			Country:  h.Geo.CountryEn,
 			Prov:     h.Geo.ProvEn,
@@ -112,19 +123,6 @@ func tableDataGenerator(h trace.Hop) *rowData {
 			Owner:    h.Geo.Owner,
 		}
 
-		if h.Geo == nil {
-			return r
-		}
-
-		if h.Geo.Owner == "" {
-			h.Geo.Owner = h.Geo.Isp
-		}
-		r.Asnumber = h.Geo.Asnumber
-		r.Country = h.Geo.CountryEn
-		r.Prov = h.Geo.ProvEn
-		r.City = h.Geo.CityEn
-		r.District = h.Geo.District
-		r.Owner = h.Geo.Owner
 		return r
 	}
 }

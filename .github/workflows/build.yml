@@ -1,200 +1,433 @@
 name: Build & Release
 
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
     paths:
       - "**/*.go"
+      - "**/testdata/**"
+      - ".cross_compile.sh"
+      - ".github/ci-paths.json"
+      - ".github/workflows/build.yml"
+      - "assets/windivert/**"
+      - "default.pgo"
       - "go.mod"
       - "go.sum"
-      - ".github/workflows/*.yml"
+      - "scripts/ci/**"
+      - "server/web/**"
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
       - "**/*.go"
+      - "**/testdata/**"
+      - ".cross_compile.sh"
+      - ".github/ci-paths.json"
+      - ".github/workflows/build.yml"
+      - "assets/windivert/**"
+      - "default.pgo"
       - "go.mod"
       - "go.sum"
-      - ".github/workflows/*.yml"
+      - "scripts/ci/**"
+      - "server/web/**"
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.allow_fail || false }}
     strategy:
+      fail-fast: false
       matrix:
-        # Include amd64 on all platforms.
-        goos: [windows, freebsd, openbsd, linux, dragonfly, darwin]
+        goos: [windows, freebsd, openbsd, linux, dragonfly]
         goarch: [amd64, 386]
         exclude:
-          # Exclude i386 on darwin and dragonfly.
           - goarch: 386
             goos: dragonfly
-          - goarch: 386
-            goos: darwin
         include:
-          # BEIGIN MacOS ARM64
-          - goos: darwin
-            goarch: arm64
-          # END macOS ARM64
-          # BEGIN Linux ARM 5 6 7
-          - goos: linux
-            goarch: arm
-            goarm: 7
-          - goos: linux
-            goarch: arm
-            goarm: 6
-          - goos: linux
-            goarch: arm
-            goarm: 5
-          # END Linux ARM 5 6 7
-          # BEGIN Android ARM 8
-          - goos: android
-            goarch: arm64
-          # END Android ARM 8
-          # Windows ARM
-          - goos: windows
-            goarch: arm64
-          - goos: windows
-            goarch: arm
-            goarm: 7
-          # BEGIN Other architectures
-          # BEGIN riscv64 & ARM64
-          - goos: linux
-            goarch: arm64
-          - goos: linux
-            goarch: riscv64
-          # END riscv64 & ARM64
-          # BEGIN MIPS
-          - goos: linux
-            goarch: mips64
-          - goos: linux
-            goarch: mips64le
-          - goos: linux
-            goarch: mipsle
-          - goos: linux
-            goarch: mips
-          - goos: linux
-            goarch: mipsle
-            gomips: softfloat
-          - goos: linux
-            goarch: mips
-            gomips: softfloat
-          # END MIPS
-          # BEGIN PPC
-          - goos: linux
-            goarch: ppc64
-          - goos: linux
-            goarch: ppc64le
-          # END PPC
-          # BEGIN FreeBSD ARM
-          - goos: freebsd
-            goarch: arm64
-          - goos: freebsd
-            goarch: arm
-            goarm: 7
-          # END FreeBSD ARM
-          # BEGIN S390X
-          - goos: linux
-            goarch: s390x
-          # END S390X
-          # END Other architectures
-          # BEGIN OPENBSD ARM
-          - goos: openbsd
-            goarch: arm64
-          - goos: openbsd
-            goarch: arm
-            goarm: 7
+          - { goos: linux,   goarch: arm,    goarm: 7 }
+          - { goos: linux,   goarch: arm,    goarm: 6 }
+          - { goos: linux,   goarch: arm,    goarm: 5 }
+          - { goos: android, goarch: arm64 }
+          - { goos: windows, goarch: arm64 }
+          # windows/arm 已于 Go 1.26 移除
+          - { goos: linux,   goarch: arm64 }
+          - { goos: linux,   goarch: riscv64 }
+          - { goos: linux,   goarch: loong64 }
+          - { goos: linux,   goarch: mips64 }
+          - { goos: linux,   goarch: mips64le }
+          - { goos: linux,   goarch: mipsle }
+          - { goos: linux,   goarch: mips }
+          - { goos: linux,   goarch: mipsle, gomips: softfloat }
+          - { goos: linux,   goarch: mips,   gomips: softfloat }
+          - { goos: linux,   goarch: ppc64 }
+          - { goos: linux,   goarch: ppc64le }
+          - { goos: freebsd, goarch: arm64 }
+          - { goos: freebsd, goarch: arm,    goarm: 7 }
+          - { goos: linux,   goarch: s390x }
+          - { goos: openbsd, goarch: arm64 }
+          - { goos: openbsd, goarch: arm,    goarm: 7 }
     env:
-      GOOS: ${{ matrix.goos }}
+      GOTOOLCHAIN: go1.27.4
+      CGO_ENABLED: ${{ matrix.goos == 'android' && 1 || 0 }}
+      GOOS:   ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}
-      GOARM: ${{ matrix.goarm }}
+      GOARM:  ${{ matrix.goarm }}
       GOMIPS: ${{ matrix.gomips }}
-      CGO_ENABLED: 0
     steps:
       - name: Checkout codebase
-        uses: actions/checkout@v4
-      - name: Show workflow information
-        run: |
-          if [ ! -z $GOARM ]; then
-            export GOARM=v$GOARM
-          fi
-          export _NAME="nexttrace_${GOOS}_${GOARCH}${GOARM}"
-          if [ "$GOOS" == "windows" ]; then
-            export _NAME="$_NAME.exe"
-          fi
-          if [ "$GOMIPS" == "softfloat" ]; then
-            export _NAME="${_NAME}_softfolat"
-          fi
-          echo "GOOS: $GOOS, GOARCH: $GOARCH, GOARM: $GOARM, GOMIPS: $GOMIPS, RELEASE_NAME: $_NAME"
-          echo "ASSET_NAME=$_NAME" >> $GITHUB_ENV
-          echo "BUILD_VERSION=$(git describe --tags --always)" >> $GITHUB_ENV
-          echo "BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_ENV
-          echo "COMMIT_SHA1=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
-      - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/checkout@v7
         with:
-          go-version: '1.22'
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Go (built-in cache)
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+          check-latest: true
+          cache: true
+
+      - name: Show Go toolchain info
+        run: |
+          set -Eeuo pipefail
+          go version && go env && echo "Supported targets (dist list):" && go tool dist list | sort -u
+
+      - name: Setup Android NDK
+        if: matrix.goos == 'android'
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+          add-to-path: false
+
+      - name: Resolve build metadata
+        run: |
+          set -Eeuo pipefail
+          BUILD_VERSION="$(git describe --tags --always 2>/dev/null || echo dev)"
+          BUILD_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          COMMIT_SHA1="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
+          ARM_SUFFIX=""
+          if [ -n "${GOARM:-}" ]; then ARM_SUFFIX="v${GOARM}"; fi
+          PLATFORM="${GOOS}_${GOARCH}${ARM_SUFFIX}"
+          EXT=""
+          if [ "${GOOS}" = "windows" ]; then EXT=".exe"; fi
+          SOFT=""
+          if [ "${GOMIPS:-}" = "softfloat" ]; then SOFT="_softfloat"; fi
+          if [ "$GOOS" = "android" ]; then
+            ANDROID_API=21
+            TOOLCHAIN_BIN="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            export CC="$TOOLCHAIN_BIN/aarch64-linux-android${ANDROID_API}-clang"
+            echo "CC=${CC}" >> "$GITHUB_ENV"
+          fi
+
+          echo "BUILD_VERSION=${BUILD_VERSION}" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=${BUILD_DATE}"       >> "$GITHUB_ENV"
+          echo "COMMIT_SHA1=${COMMIT_SHA1}"     >> "$GITHUB_ENV"
+          echo "ARM_SUFFIX=${ARM_SUFFIX}"       >> "$GITHUB_ENV"
+          echo "PLATFORM=${PLATFORM}"           >> "$GITHUB_ENV"
+          echo "EXT=${EXT}"                     >> "$GITHUB_ENV"
+          echo "SOFT=${SOFT}"                   >> "$GITHUB_ENV"
+
       - name: Get project dependencies
         run: go mod download
-      - name: Build
+
+      - name: Install UPX (selected Linux targets)
+        if: >
+          matrix.goos == 'linux' && (
+            matrix.goarch == 'amd64' ||
+            matrix.goarch == '386'   ||
+            matrix.goarch == 'arm64' ||
+            (matrix.goarch == 'arm' && matrix.goarm == '7')
+          )
         run: |
-          go build -trimpath -o dist/${ASSET_NAME} \
-            -ldflags "-X 'github.com/nxtrace/NTrace-core/config.Version=${BUILD_VERSION}' \
-                      -X 'github.com/nxtrace/NTrace-core/config.BuildDate=${BUILD_DATE}' \
-                      -X 'github.com/nxtrace/NTrace-core/config.CommitID=${COMMIT_SHA1}'\
-                      -w -s"
-      - name: Upload files to Artifacts
-        uses: actions/upload-artifact@v4
+          sudo apt-get update
+          sudo apt-get install -y upx
+
+      - name: Build all flavors
+        run: |
+          mkdir -p dist
+          LD_BASE="-X github.com/nxtrace/NTrace-core/config.Version=${BUILD_VERSION} \
+                   -X github.com/nxtrace/NTrace-core/config.BuildDate=${BUILD_DATE} \
+                   -X github.com/nxtrace/NTrace-core/config.CommitID=${COMMIT_SHA1} \
+                   -w -s"
+          for SPEC in "nexttrace:" "nexttrace-tiny:flavor_tiny" "ntr:flavor_ntr"; do
+            BIN="${SPEC%%:*}"
+            TAGS="${SPEC#*:}"
+            NAME="${BIN}_${PLATFORM}${EXT}${SOFT}"
+            BUILD_ARGS=(-trimpath)
+            if [ -n "$TAGS" ]; then BUILD_ARGS+=( -tags "$TAGS" ); fi
+            BUILD_ARGS+=( -o "dist/${NAME}" -ldflags "$LD_BASE" )
+            echo "build => dist/${NAME}  (tags: ${TAGS:-none})"
+            go build "${BUILD_ARGS[@]}"
+          done
+
+      - name: Verify tiny/ntr decoupling
+        run: |
+          set -Eeuo pipefail
+          for TAGS in "flavor_tiny" "flavor_ntr"; do
+            DEPS="$(go list -deps -tags "${TAGS}" .)"
+            if grep -qE '^github\.com/natesales/q($|/)' <<<"${DEPS}"; then
+              echo "FAIL: ${TAGS} compile dependency graph contains q"
+              exit 1
+            fi
+          done
+          for BIN in "nexttrace-tiny" "ntr"; do
+            FNAME="${BIN}_${PLATFORM}${EXT}${SOFT}"
+            if ! BUILD_INFO="$(go version -m "dist/${FNAME}" 2>&1)"; then
+              echo "FAIL: unable to read Go build info from ${FNAME}"
+              echo "${BUILD_INFO}"
+              exit 1
+            fi
+            if grep -qE 'github\.com/gin-gonic/gin|github\.com/jsdelivr/globalping-cli|github\.com/natesales/q' <<<"${BUILD_INFO}"; then
+              echo "FAIL: ${FNAME} contains gin, globalping-cli, or q dependency"
+              exit 1
+            fi
+          done
+          echo "Decoupling check passed"
+
+      - name: Compress selected Linux artifacts
+        if: >
+          matrix.goos == 'linux' && (
+            matrix.goarch == 'amd64' ||
+            matrix.goarch == '386'   ||
+            matrix.goarch == 'arm64' ||
+            (matrix.goarch == 'arm' && matrix.goarm == '7')
+          )
+        run: |
+          set -Eeuo pipefail
+          for BIN in "nexttrace" "nexttrace-tiny" "ntr"; do
+            FNAME="${BIN}_${PLATFORM}${EXT}${SOFT}"
+            upx -9 "dist/${FNAME}"
+          done
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.ASSET_NAME }}
-          path: |
-            dist/${{ env.ASSET_NAME }}
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with: # 将下述可执行文件 release 上去
-          draft: true # Release草稿
-          files: |
-            dist/*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GT_Token }}
+          name: build-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm && format('-v{0}', matrix.goarm) || '' }}${{ matrix.gomips && format('-{0}', matrix.gomips) || '' }}
+          path: dist/
+          if-no-files-found: error
 
-  publish-new-formula:
-    needs: build
-    # The type of runner that the job will run on
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
+  build-darwin:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix: { goarch: [ amd64, arm64 ] }
+    env:
+      GOTOOLCHAIN: go1.27.4
+      CGO_ENABLED: 1
+      GOOS: darwin
+      GOARCH: ${{ matrix.goarch }}
     steps:
-      # Runs a single command using the runners shell
-      - name: config git
+      - name: Checkout codebase
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Go (built-in cache)
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+          check-latest: true
+          cache: true
+
+      - name: Show Go toolchain info
         run: |
-          git config --global user.email "${{ secrets.git_mail }}"
-          git config --global user.name "${{ secrets.git_name }}"
-      - name: Clone repo
+          set -Eeuo pipefail
+          go version && go env && echo "Supported targets (dist list):" && go tool dist list | sort -u
+
+      - name: Sanity check (Xcode/SDK/lipo/pcap)
         run: |
-          git clone https://github.com/nxtrace/homebrew-nexttrace.git
-      - name: Exec scipt
+          set -Eeuo pipefail
+          xcode-select -p
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "$SDKROOT"
+          clang --version || true
+          xcrun -f lipo
+          command -v lipo >/dev/null || (echo "lipo not found"; exit 1)
+          test -f "$SDKROOT/usr/include/pcap/pcap.h" || (echo "pcap headers not found in SDK"; exit 1)
+
+      - name: Resolve build metadata + Darwin CGO flags
         run: |
-          cd homebrew-nexttrace
-          bash genFormula.sh
-      # - name: setup SSH keys and known_hosts
-      #   run: |
-      #     mkdir -p ~/.ssh
-      #     ssh-keyscan github.com >> ~/.ssh/known_hosts
-      #     ssh-agent -a $SSH_AUTH_SOCK > /dev/null
-      #     ssh-add - <<< "${{ secrets.ID_RSA }}"
-      #   env:
-      #     SSH_AUTH_SOCK: /tmp/ssh_agent.sock
-      - name: Git Push
+          set -Eeuo pipefail
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          if [ "${GOARCH}" = "amd64" ]; then ARCH_FLAG="-arch x86_64"; else ARCH_FLAG="-arch arm64"; fi
+          CC="$(xcrun -f clang)";  CXX="$(xcrun -f clang++)"
+          echo "CC=${CC}"   >> "$GITHUB_ENV"
+          echo "CXX=${CXX}" >> "$GITHUB_ENV"
+          echo "CGO_CFLAGS=-isysroot ${SDKROOT} ${ARCH_FLAG} -mmacosx-version-min=13.0"  >> "$GITHUB_ENV"
+          echo "CGO_LDFLAGS=-isysroot ${SDKROOT} ${ARCH_FLAG} -mmacosx-version-min=13.0" >> "$GITHUB_ENV"
+
+          BUILD_VERSION="$(git describe --tags --always 2>/dev/null || echo dev)"
+          BUILD_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          COMMIT_SHA1="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+          echo "BUILD_VERSION=${BUILD_VERSION}" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=${BUILD_DATE}"       >> "$GITHUB_ENV"
+          echo "COMMIT_SHA1=${COMMIT_SHA1}"     >> "$GITHUB_ENV"
+
+      - name: Get project dependencies
+        run: go mod download
+
+      - name: Build all flavors (Darwin, CGO+libpcap via SDK)
         run: |
-          cd homebrew-nexttrace
-          git commit -am 'Publish a new version with Formula' || true
-          git remote set-url origin https://${{ secrets.gt_token }}@github.com/nxtrace/homebrew-nexttrace.git
-          git push
-        # env:
-        #   SSH_AUTH_SOCK: /tmp/ssh_agent.sock
-      - run: echo "🍏 This job's status is ${{ job.status }}."
+          set -Eeuo pipefail
+          mkdir -p dist
+          LD_BASE="-X github.com/nxtrace/NTrace-core/config.Version=${BUILD_VERSION} \
+                   -X github.com/nxtrace/NTrace-core/config.BuildDate=${BUILD_DATE} \
+                   -X github.com/nxtrace/NTrace-core/config.CommitID=${COMMIT_SHA1} \
+                   -macos=13.0 -w -s"
+          for SPEC in "nexttrace:" "nexttrace-tiny:flavor_tiny" "ntr:flavor_ntr"; do
+            BIN="${SPEC%%:*}"
+            TAGS="${SPEC#*:}"
+            NAME="${BIN}_${GOOS}_${GOARCH}"
+            BUILD_ARGS=(-trimpath)
+            if [ -n "$TAGS" ]; then BUILD_ARGS+=( -tags "$TAGS" ); fi
+            BUILD_ARGS+=( -o "dist/${NAME}" -ldflags "$LD_BASE" )
+            echo "build => dist/${NAME}  (tags: ${TAGS:-none})"
+            go build "${BUILD_ARGS[@]}"
+          done
+
+      - name: Verify Darwin minimum OS
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          artifacts=(dist/*_darwin_"${GOARCH}")
+          if [[ "${#artifacts[@]}" -ne 3 ]]; then
+            echo "FAIL: expected 3 Darwin artifacts, found ${#artifacts[@]}" >&2
+            exit 1
+          fi
+
+          for artifact in "${artifacts[@]}"; do
+            vtool_info="$(xcrun vtool -show-build "${artifact}")"
+            vtool_commands="$(awk '$1 == "cmd" && $2 == "LC_BUILD_VERSION" { count++ } END { print count + 0 }' <<<"${vtool_info}")"
+            vtool_minos="$(awk '$1 == "minos" { print $2 }' <<<"${vtool_info}")"
+            if [[ "${vtool_commands}" != "1" || "${vtool_minos}" != "13.0" ]]; then
+              echo "FAIL: ${artifact} does not have exactly one LC_BUILD_VERSION with minos 13.0" >&2
+              echo "${vtool_info}" >&2
+              exit 1
+            fi
+
+            otool_info="$(otool -l "${artifact}")"
+            otool_minos="$(awk '
+              $1 == "cmd" { in_build_version = ($2 == "LC_BUILD_VERSION") }
+              in_build_version && $1 == "minos" { print $2 }
+            ' <<<"${otool_info}")"
+            if [[ "${otool_minos}" != "13.0" ]]; then
+              echo "FAIL: otool did not confirm minos 13.0 for ${artifact}" >&2
+              echo "${otool_info}" >&2
+              exit 1
+            fi
+            echo "verified ${artifact}: LC_BUILD_VERSION minos 13.0"
+          done
+
+      - name: Verify tiny/ntr decoupling
+        run: |
+          set -Eeuo pipefail
+          for TAGS in "flavor_tiny" "flavor_ntr"; do
+            DEPS="$(go list -deps -tags "${TAGS}" .)"
+            if grep -qE '^github\.com/natesales/q($|/)' <<<"${DEPS}"; then
+              echo "FAIL: ${TAGS} compile dependency graph contains q"
+              exit 1
+            fi
+          done
+          for BIN in "nexttrace-tiny" "ntr"; do
+            FNAME="${BIN}_${GOOS}_${GOARCH}"
+            if ! BUILD_INFO="$(go version -m "dist/${FNAME}" 2>&1)"; then
+              echo "FAIL: unable to read Go build info from ${FNAME}"
+              echo "${BUILD_INFO}"
+              exit 1
+            fi
+            if grep -qE 'github\.com/gin-gonic/gin|github\.com/jsdelivr/globalping-cli|github\.com/natesales/q' <<<"${BUILD_INFO}"; then
+              echo "FAIL: ${FNAME} contains gin, globalping-cli, or q dependency"
+              exit 1
+            fi
+          done
+          echo "Decoupling check passed"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-darwin-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+
+  # Build Universal binaries for all flavors
+  darwin-universal:
+    runs-on: macos-latest
+    needs: [ build-darwin ]
+    steps:
+      - name: Download darwin slices (flatten)
+        uses: actions/download-artifact@v8
+        with:
+          pattern: build-darwin-*
+          merge-multiple: true
+          path: dist
+
+      - name: Make macOS Universal (amd64+arm64) for all flavors
+        run: |
+          set -Eeuo pipefail
+          for BIN in nexttrace nexttrace-tiny ntr; do
+            AMD64="dist/${BIN}_darwin_amd64"
+            ARM64="dist/${BIN}_darwin_arm64"
+            if [ -f "$AMD64" ] && [ -f "$ARM64" ]; then
+              lipo -create -output "dist/${BIN}_darwin_universal" "$AMD64" "$ARM64"
+              file "dist/${BIN}_darwin_universal" || true
+              echo "Built: dist/${BIN}_darwin_universal"
+            else
+              echo "Missing darwin slices for ${BIN}; cannot build universal." >&2
+              exit 1
+            fi
+          done
+          ls -l dist
+
+      - name: Upload universal artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-darwin-universal
+          path: |
+            dist/nexttrace_darwin_universal
+            dist/nexttrace-tiny_darwin_universal
+            dist/ntr_darwin_universal
+          if-no-files-found: error
+
+  # Download all build artifacts and publish to a single release
+  release:
+    runs-on: ubuntu-latest
+    needs: [ build, build-darwin, darwin-universal ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts (flatten)
+        uses: actions/download-artifact@v8
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: dist_release
+
+      - name: Show downloaded files
+        run: |
+          set -Eeuo pipefail
+          ls -lah dist_release
+          test -n "$(find dist_release -type f -print -quit)" || { echo "No artifacts found in dist_release"; exit 1; }
+
+      - name: Create GitHub Release (draft)
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          files: dist_release/*
+          token: ${{ secrets.GT_TOKEN }}
+          fail_on_unmatched_files: true

@@ -6,17 +6,22 @@ import (
 	"time"
 
 	"github.com/tidwall/gjson"
+
+	"github.com/nxtrace/NTrace-core/util"
 )
 
 func IPInSight(ip string, timeout time.Duration, _ string, _ bool) (*IPGeoData, error) {
-	client := &http.Client{
-		// 2 秒超时
-		Timeout: timeout,
-	}
-	resp, err := client.Get(token.BaseOrDefault("https://api.ipinsight.io/ip/") + ip + "?token=" + token.ipinsight)
+	client := util.NewSharedGeoHTTPClient(timeout)
+	req, cancel, err := newGeoRequest(http.MethodGet, token.BaseOrDefault("https://api.ipinsight.io/ip/")+ip+"?token="+token.ipinsight, timeout)
 	if err != nil {
 		return nil, err
 	}
+	defer cancel()
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err

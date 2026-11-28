@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/spf13/viper"
+	"github.com/nxtrace/NTrace-core/config"
 )
 
 type PtrRow struct {
@@ -31,7 +31,10 @@ func matchesPattern(prefix string, s string) bool {
 }
 
 func FindPtrRecord(ptr string) (PtrRow, error) {
-	path := viper.Get("ptrPath").(string)
+	path := config.PtrPath()
+	if path == "" {
+		return PtrRow{}, errors.New("ptrPath not configured")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return PtrRow{}, err

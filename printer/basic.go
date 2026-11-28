@@ -2,12 +2,15 @@ package printer
 
 import (
 	"fmt"
-	"github.com/nxtrace/NTrace-core/config"
-	"github.com/nxtrace/NTrace-core/trace"
-	"github.com/nxtrace/NTrace-core/util"
 	"net"
+	"strings"
 
 	"github.com/fatih/color"
+
+	"github.com/nxtrace/NTrace-core/config"
+	"github.com/nxtrace/NTrace-core/ipgeo"
+	"github.com/nxtrace/NTrace-core/trace"
+	"github.com/nxtrace/NTrace-core/util"
 )
 
 var version = config.Version
@@ -25,34 +28,21 @@ func Version() {
 
 func CopyRight() {
 	sponsor()
-	fmt.Fprintf(color.Output, "\n%s\n%s %s\n%s %s\n%s %s, %s, %s, %s\n%s %s\n",
+	fmt.Fprintf(color.Output, "\n%s\n%s %s\n%s %s\n%s %s, %s, %s, %s, %s\n%s %s\n",
 		color.New(color.FgCyan, color.Bold).Sprintf("%s", "NextTrace CopyRight"),
-		//color.New(color.FgGreen, color.Bold).Sprintf("%s", "Contact Us"),
-		//color.New(color.FgWhite, color.Bold).Sprintf("%s", "Feedback Email:"),
-		//color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "nt@moeqing.com"),
-		//color.New(color.FgWhite, color.Bold).Sprintf("%s", "HomePage:"),
-		//color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "github.com/nxtrace"),
 		color.New(color.FgWhite, color.Bold).Sprintf("%s", "Honorary Founder:"),
 		color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "Leo"),
-		//color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "i@leo.moe"),
 		color.New(color.FgWhite, color.Bold).Sprintf("%s", "Project Chair:"),
 		color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "Tso"),
 		color.New(color.FgWhite, color.Bold).Sprintf("%s", "Core-Developer:"),
 		color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "Leo"),
-		//color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "i@leo.moe"),
 		color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "Vincent"),
-		//color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "i@vincent.moe"),
 		color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "zhshch"),
-		//color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "zhshch@athorx.com"),
+		color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "Yunlq"),
 		color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "Tso"),
-		//color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "tsosunchia@gmail.com"),
 		color.New(color.FgWhite, color.Bold).Sprintf("%s", "Infra Maintainer:"),
 		color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "Tso"),
-		//color.New(color.FgWhite, color.Bold).Sprintf("%s", "NOC Manager:"),
-		//color.New(color.FgHiBlue, color.Bold).Sprintf("%s", "YekongTAT"),
-		//color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "tsosunchia@gmail.com"),
 	)
-	//PluginCopyRight()
 }
 
 func sponsor() {
@@ -68,34 +58,35 @@ func sponsor() {
 	)
 }
 
-//func PluginCopyRight() {
-//	fmt.Fprintf(color.Output, "%s\n%s %s\n\n",
-//		color.New(color.FgGreen, color.Bold).Sprintf("%s", "NextTrace Map Plugin Author"),
-//		color.New(color.FgWhite, color.Bold).Sprintf("%s", "Tso"),
-//		color.New(color.FgHiBlack, color.Bold).Sprintf("%s", "tsosunchia@gmail.com"),
-//	)
-//}
-
-func PrintTraceRouteNav(ip net.IP, domain string, dataOrigin string, maxHops int, packetSize int) {
+func PrintTraceRouteNav(ip net.IP, domain string, dataOrigin string, maxHops int, packetSize int, srcAddr string, mode string) {
+	dataOrigin = ipgeo.CanonicalizeNextTraceAPIProvider(dataOrigin)
 	fmt.Println("IP Geo Data Provider: " + dataOrigin)
-	if util.EnableHidDstIP == "" {
+	if srcAddr == "" {
+		srcAddr = "traceroute to"
+	} else {
+		srcAddr += " ->"
+	}
+	if !util.EnableHidDstIP {
 		if ip.String() == domain {
-			fmt.Printf("traceroute to %s, %d hops max, %d bytes payload\n", ip.String(), maxHops, packetSize)
+			fmt.Printf("%s %s, %d hops max, %s, %s mode\n", srcAddr, ip.String(), maxHops, trace.FormatPacketSizeLabel(packetSize), strings.ToUpper(mode))
 		} else {
-			fmt.Printf("traceroute to %s (%s), %d hops max, %d bytes payload\n", ip.String(), domain, maxHops, packetSize)
+			fmt.Printf("%s %s (%s), %d hops max, %s, %s mode\n", srcAddr, ip.String(), domain, maxHops, trace.FormatPacketSizeLabel(packetSize), strings.ToUpper(mode))
 		}
 	} else {
-		fmt.Printf("traceroute to %s, %d hops max, %d bytes payload\n", util.HideIPPart(ip.String()), maxHops, packetSize)
+		fmt.Printf("%s %s, %d hops max, %s, %s mode\n", srcAddr, util.HideIPPart(ip.String()), maxHops, trace.FormatPacketSizeLabel(packetSize), strings.ToUpper(mode))
 	}
 }
 
 func applyLangSetting(h *trace.Hop) {
+	if h.Geo == nil || h.Geo.Source == trace.PendingGeoSource {
+		return
+	}
 	if len(h.Geo.Country) <= 1 {
-		//打印h.geo
+		// 打印 h.Geo
 		if h.Geo.Whois != "" {
 			h.Geo.Country = h.Geo.Whois
 		} else {
-			if h.Geo.Source != "LeoMoeAPI" {
+			if !ipgeo.IsNextTraceAPIProvider(h.Geo.Source) {
 				h.Geo.Country = "网络故障"
 				h.Geo.CountryEn = "Network Error"
 			} else {
@@ -107,11 +98,12 @@ func applyLangSetting(h *trace.Hop) {
 
 	if h.Lang == "en" {
 		if h.Geo.Country == "Anycast" {
-
 		} else if h.Geo.Prov == "骨干网" {
 			h.Geo.Prov = "BackBone"
 		} else if h.Geo.ProvEn == "" {
-			h.Geo.Country = h.Geo.CountryEn
+			if h.Geo.CountryEn != "" {
+				h.Geo.Country = h.Geo.CountryEn
+			}
 		} else {
 			if h.Geo.CityEn == "" {
 				h.Geo.Country = h.Geo.ProvEn
@@ -124,5 +116,4 @@ func applyLangSetting(h *trace.Hop) {
 			}
 		}
 	}
-
 }

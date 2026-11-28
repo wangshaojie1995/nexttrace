@@ -1,265 +1,438 @@
 package wshandle
 
 import (
-	"crypto/tls"
-	"github.com/nxtrace/NTrace-core/pow"
-	"github.com/nxtrace/NTrace-core/util"
+	"context"
+	"errors"
 	"log"
 	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/nxtrace/NTrace-core/pow"
+	"github.com/nxtrace/NTrace-core/util"
+)
+
+func formatHostPort(addr, port string) string {
+	clean := strings.TrimSpace(addr)
+	clean = strings.Trim(clean, "[]")
+	return net.JoinHostPort(clean, port)
+}
+
+type wsWriteJob struct {
+	id         uint64
+	generation uint64
+	genDone    <-chan struct{}
+	wire       wsWire
+	kind       wsWriteKind
+	msgType    int
+	data       []byte
+	requestIP  string
+	requestCtx context.Context
+	stopCancel func() bool
+	awaitReply bool
+	progress   *wsWriteProgress
+	reply      chan<- string
+	pongSerial uint64
+}
+
+type wsWriteProgress struct {
+	began     atomic.Bool
+	succeeded atomic.Bool
+}
+
+const (
+	wsClientWriteQueueSize = 1024
+	wsClientWriteTimeout   = 5 * time.Second
+	wsClientDialTimeout    = 5 * time.Second
+	wsClientPingInterval   = 54 * time.Second
+	wsClientReconnectDelay = 200 * time.Millisecond
+	wsClientDialRetryDelay = time.Second
 )
 
 type WsConn struct {
-	Connecting   bool
-	Connected    bool            // 连接状态
-	MsgSendCh    chan string     // 消息发送通道
-	MsgReceiveCh chan string     // 消息接收通道
-	Done         chan struct{}   // 发送结束通道
-	Exit         chan bool       // 程序退出信号
-	Interrupt    chan os.Signal  // 终端中止信号
-	Conn         *websocket.Conn // 主连接
-	ConnMux      sync.Mutex      // 连接互斥锁
+	Connecting       bool
+	Connected        bool            // 连接状态
+	MsgSendCh        chan string     // 消息发送通道
+	MsgReceiveCh     chan string     // 消息接收通道
+	Done             chan struct{}   // 发送结束通道
+	Exit             chan bool       // 程序退出信号
+	Interrupt        chan os.Signal  // 终端中止信号
+	Conn             *websocket.Conn // 主连接
+	ConnMux          sync.Mutex      // 连接互斥锁
+	stateMu          sync.RWMutex
+	closeOnce        sync.Once
+	closeSignal      sync.Once
+	receiveOnce      sync.Once
+	closeCh          chan struct{} // signals background loops to exit
+	baseCtx          context.Context
+	rootCtx          context.Context
+	cancelRoot       context.CancelCauseFunc
+	managed          bool
+	phase            wsPhase
+	stateChanged     chan struct{}
+	doneClosed       bool
+	supervisorOnce   sync.Once
+	supervisorReady  chan struct{}
+	supervisorDone   chan struct{}
+	firstAttemptDone chan struct{}
+	firstAttemptOnce sync.Once
+	firstAttemptErr  error
+	submitCh         chan wsSubmission
+	requestCancels   chan wsRequestCancel
+	dialResults      chan wsDialResult
+	readEvents       chan wsReadEvent
+	managedWriteCh   chan wsWriteJob
+	writeResults     chan wsWriteResult
+	workerWG         sync.WaitGroup
+	directIP         bool
+	apiHost          string
+	apiPort          string
+	apiFastIP        string
+	syncFirstAttempt bool
 }
 
-var wsconn *WsConn
-var host, port, fastIp string
-var envToken = util.EnvToken
-var cacheToken string
-var cacheTokenFailedTimes int
-
-func (c *WsConn) keepAlive() {
-	go func() {
-		// 开启一个定时器
-		for {
-			<-time.After(time.Second * 54)
-			if c.Connected {
-				err := c.Conn.WriteMessage(websocket.TextMessage, []byte("ping"))
-				if err != nil {
-					log.Println(err)
-					c.Connected = false
-					return
-				}
-			}
-		}
-	}()
-	for {
-		if !c.Connected && !c.Connecting {
-			c.Connecting = true
-			c.recreateWsConn()
-			// log.Println("WebSocket 连接意外断开，正在尝试重连...")
-			// return
-		}
-		// 降低检测频率，优化 CPU 占用情况
-		<-time.After(200 * time.Millisecond)
+func (c *WsConn) ensureCompatSignalsLocked() {
+	if c.stateChanged == nil {
+		c.stateChanged = make(chan struct{})
+	}
+	if c.closeCh == nil {
+		c.closeCh = make(chan struct{})
+	}
+	if c.rootCtx == nil {
+		c.rootCtx, c.cancelRoot = context.WithCancelCause(context.Background())
 	}
 }
 
-func (c *WsConn) messageReceiveHandler() {
-	// defer close(c.Done)
-	for {
-		if c.Connected {
-			_, msg, err := c.Conn.ReadMessage()
-			if err != nil {
-				// 读取信息出错，连接已经意外断开
-				// log.Println(err)
-				c.Connected = false
-				return
-			}
-			if string(msg) != "pong" {
-				c.MsgReceiveCh <- string(msg)
-			}
-		}
+func (c *WsConn) notifyStateLocked() {
+	if c.stateChanged == nil {
+		c.stateChanged = make(chan struct{})
+		return
 	}
+	close(c.stateChanged)
+	c.stateChanged = make(chan struct{})
 }
 
-func (c *WsConn) messageSendHandler() {
-	for {
-		// 循环监听发送
+func (c *WsConn) stateSnapshot() (connected bool, phase wsPhase, changed <-chan struct{}, rootDone <-chan struct{}) {
+	c.stateMu.Lock()
+	c.ensureCompatSignalsLocked()
+	connected = c.Connected
+	phase = c.phase
+	changed = c.stateChanged
+	rootDone = c.rootCtx.Done()
+	c.stateMu.Unlock()
+	return
+}
+
+func (c *WsConn) closeSignalChan() {
+	if c == nil {
+		return
+	}
+	c.closeSignal.Do(func() {
+		c.stateMu.Lock()
+		c.ensureCompatSignalsLocked()
+		ch := c.closeCh
+		c.stateMu.Unlock()
+		close(ch)
+	})
+}
+
+func (c *WsConn) closeReceiveChannel() {
+	c.receiveOnce.Do(func() {
+		if c.MsgReceiveCh != nil {
+			close(c.MsgReceiveCh)
+		}
+	})
+}
+
+func (c *WsConn) getDoneChan() chan struct{} {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.Done
+}
+
+func (c *WsConn) closeDoneLocked() {
+	if c.Done != nil && !c.doneClosed {
 		select {
 		case <-c.Done:
-			log.Println("go-routine has been returned")
-			return
-		case t := <-c.MsgSendCh:
-			// log.Println(t)
-			if !c.Connected {
-				c.MsgReceiveCh <- `{"ip":"` + t + `", "asnumber":"API Server Error"}`
-			} else {
-				err := c.Conn.WriteMessage(websocket.TextMessage, []byte(t))
-				if err != nil {
-					log.Println("write:", err)
-					return
-				}
-			}
-		// 来自终端的中断运行请求
-		case <-c.Interrupt:
-			// 向 websocket 发起关闭连接任务
-			err := c.Conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			if err != nil {
-				// log.Println("write close:", err)
-				os.Exit(1)
-			}
-			select {
-			// 等到了结果，直接退出
-			case <-c.Done:
-			// 如果等待 1s 还是拿不到结果，不再等待，超时退出
-			case <-time.After(time.Second):
-			}
-			os.Exit(1)
-			// return
+		default:
+			close(c.Done)
 		}
+		c.doneClosed = true
+		c.notifyStateLocked()
 	}
 }
 
-func (c *WsConn) recreateWsConn() {
-	// 尝试重新连线
-	u := url.URL{Scheme: "wss", Host: fastIp + ":" + port, Path: "/v3/ipGeoWs"}
-	// log.Printf("connecting to %s", u.String())
-	jwtToken, ua := envToken, []string{"Privileged Client"}
-	err := error(nil)
-	if envToken == "" {
-		// 无环境变量 token
-		if cacheToken == "" {
-			// 无cacheToken, 重新获取 token
-			if util.GetPowProvider() == "" {
-				jwtToken, err = pow.GetToken(fastIp, host, port)
-			} else {
-				jwtToken, err = pow.GetToken(util.GetPowProvider(), util.GetPowProvider(), port)
+// ErrRequestResponseUnsupported reports that a compatibility WsConn has no
+// supervisor capable of binding a response to its request generation.
+var ErrRequestResponseUnsupported = errors.New("wshandle: request-bound responses require a managed connection")
+
+var (
+	errWriteQueueFull = errors.New("wshandle: write queue full")
+	errConnClosed     = errors.New("wshandle: connection closed")
+)
+
+var wsconn *WsConn
+var wsconnMu sync.RWMutex
+var wsconnNewMu sync.Mutex
+var envToken = util.EnvToken
+var cacheTokenMu sync.Mutex
+var cacheToken string
+var createWsConnFn = createWsConn
+var wsGetFastIPFn = util.GetFastIPWithContext
+var wsGetTokenFn = pow.GetTokenWithContext
+
+type wsEndpoint struct {
+	host   string
+	port   string
+	fastIP string
+	direct bool
+}
+
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func contextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+func isContextStop(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (c *WsConn) isClosed() bool {
+	if c == nil {
+		return true
+	}
+	select {
+	case <-c.closeCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *WsConn) baseContextErr() error {
+	if c == nil {
+		return nil
+	}
+	return contextErr(c.baseCtx)
+}
+
+func (c *WsConn) suppressCanceledContextLog(err error) bool {
+	return isContextStop(err) || c.baseContextErr() != nil
+}
+
+func (c *WsConn) Close() {
+	if c == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		if c.managed {
+			if c.cancelRoot != nil {
+				c.cancelRoot(errConnClosed)
 			}
-			if err != nil {
-				log.Println(err)
-				os.Exit(1)
+			if c.Interrupt != nil {
+				signal.Stop(c.Interrupt)
 			}
-		} else {
-			// 使用 cacheToken
-			jwtToken = cacheToken
+			if c.supervisorDone != nil {
+				<-c.supervisorDone
+			}
+			return
 		}
-		ua = []string{util.UserAgent}
-	}
-	cacheToken = jwtToken
-	requestHeader := http.Header{
-		"Host":          []string{host},
-		"User-Agent":    ua,
-		"Authorization": []string{"Bearer " + jwtToken},
-	}
-	dialer := websocket.DefaultDialer
-	dialer.TLSClientConfig = &tls.Config{
-		ServerName: host,
-	}
-	proxyUrl := util.GetProxy()
-	if proxyUrl != nil {
-		dialer.Proxy = http.ProxyURL(proxyUrl)
-	}
-	ws, _, err := websocket.DefaultDialer.Dial(u.String(), requestHeader)
-	c.Conn = ws
-	if err != nil {
-		log.Println("dial:", err)
-		// <-time.After(time.Second * 1)
+
+		c.closeSignalChan()
+		if c.cancelRoot != nil {
+			c.cancelRoot(errConnClosed)
+		}
+		if c.Interrupt != nil {
+			signal.Stop(c.Interrupt)
+		}
+
+		c.stateMu.Lock()
+		conn := c.Conn
+		c.Conn = nil
 		c.Connected = false
 		c.Connecting = false
-		if cacheTokenFailedTimes > 3 {
-			cacheToken = ""
+		c.phase = wsPhaseClosed
+		c.closeDoneLocked()
+		c.notifyStateLocked()
+		c.stateMu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
 		}
-		cacheTokenFailedTimes += 1
-		//fmt.Println("重连失败", cacheTokenFailedTimes, "次")
-		return
-	} else {
-		c.Connected = true
-	}
-	c.Connecting = false
-
-	c.Done = make(chan struct{})
-	go c.messageReceiveHandler()
+		c.closeReceiveChannel()
+	})
 }
 
-func createWsConn() *WsConn {
-	proxyUrl := util.GetProxy()
-	//fmt.Println("正在连接 WS")
-	// 设置终端中断通道
+func (c *WsConn) setConnected(v bool) {
+	c.stateMu.Lock()
+	changed := c.Connected != v
+	c.Connected = v
+	if v {
+		c.phase = wsPhaseConnected
+	} else if c.phase == wsPhaseConnected {
+		c.phase = wsPhaseIdle
+	}
+	if changed {
+		c.notifyStateLocked()
+	}
+	c.stateMu.Unlock()
+}
+
+// SetConnected updates the websocket connection state under the internal lock.
+func (c *WsConn) SetConnected(v bool) {
+	if c == nil {
+		return
+	}
+	c.setConnected(v)
+}
+
+func (c *WsConn) IsConnected() bool {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.Connected
+}
+
+func (c *WsConn) IsConnecting() bool {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.Connecting
+}
+
+func (c *WsConn) WaitUntilConnected(ctx context.Context) error {
+	if c == nil {
+		return errConnClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		connected, phase, changed, rootDone := c.stateSnapshot()
+		if connected {
+			return nil
+		}
+		if phase == wsPhaseClosed {
+			return errConnClosed
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-rootDone:
+			return errConnClosed
+		case <-c.closeCh:
+			return errConnClosed
+		case <-changed:
+		}
+	}
+}
+
+func apiServerErrorMessage(ip string) string {
+	return `{"ip":"` + ip + `", "asnumber":"API Server Error"}`
+}
+
+func (c *WsConn) trySendReceiveMessage(msg string) {
+	select {
+	case c.MsgReceiveCh <- msg:
+	case <-c.closeCh:
+	default:
+		log.Println("wshandle: dropping queued receive message")
+	}
+}
+
+func initWsConnBase(ctx context.Context) (context.Context, chan os.Signal, wsEndpoint) {
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt)
-	host, port = util.GetHostAndPort()
-	// 如果 host 是一个 IP 使用默认域名
-	if valid := net.ParseIP(host); valid != nil {
-		fastIp = host
-		if len(strings.Split(fastIp, ":")) > 1 {
-			fastIp = "[" + fastIp + "]"
-		}
-		host = "origin-fallback.nxtrace.org"
-	} else {
-		// 默认配置完成，开始寻找最优 IP
-		fastIp = util.GetFastIP(host, port, true)
-	}
-	jwtToken, ua := envToken, []string{"Privileged Client"}
-	err := error(nil)
-	if envToken == "" {
-		if util.GetPowProvider() == "" {
-			jwtToken, err = pow.GetToken(fastIp, host, port)
-		} else {
-			jwtToken, err = pow.GetToken(util.GetPowProvider(), util.GetPowProvider(), port)
-		}
-		if err != nil {
-			log.Println(err)
-			os.Exit(1)
-		}
-		ua = []string{util.UserAgent}
-	}
-	cacheToken = jwtToken
-	cacheTokenFailedTimes = 0
-	requestHeader := http.Header{
-		"Host":          []string{host},
-		"User-Agent":    ua,
-		"Authorization": []string{"Bearer " + jwtToken},
-	}
-	dialer := websocket.DefaultDialer
-	dialer.TLSClientConfig = &tls.Config{
-		ServerName: host,
-	}
-	if proxyUrl != nil {
-		dialer.Proxy = http.ProxyURL(proxyUrl)
-	}
-	u := url.URL{Scheme: "wss", Host: fastIp + ":" + port, Path: "/v3/ipGeoWs"}
-	// log.Printf("connecting to %s", u.String())
 
-	c, _, err := websocket.DefaultDialer.Dial(u.String(), requestHeader)
-
-	wsconn = &WsConn{
-		Conn:         c,
-		Connected:    true,
-		Connecting:   false,
-		MsgSendCh:    make(chan string, 10),
-		MsgReceiveCh: make(chan string, 10),
+	ctx = normalizeContext(ctx)
+	targetHost, targetPort := util.GetHostAndPort()
+	endpoint := wsEndpoint{
+		host: targetHost,
+		port: targetPort,
+	}
+	if valid := net.ParseIP(targetHost); valid != nil {
+		endpoint.direct = true
+		endpoint.fastIP = targetHost
+		endpoint.host = "api.nxtrace.org"
 	}
 
-	if err != nil {
-		log.Println("dial:", err)
-		// <-time.After(time.Second * 1)
-		wsconn.Connected = false
-		wsconn.Done = make(chan struct{})
-		go wsconn.keepAlive()
-		go wsconn.messageSendHandler()
-		return wsconn
+	return ctx, interrupt, endpoint
+}
+
+func createWsConn(ctx context.Context) *WsConn {
+	ctx, interrupt, endpoint := initWsConnBase(ctx)
+	ws := newManagedWsConnWithPolicy(ctx, interrupt, endpoint, true)
+	<-ws.firstAttemptDone
+	if err := ws.firstAttemptFailure(); err != nil {
+		ws.Close()
+		panic(err)
 	}
-	// defer c.Close()
-	// 将连接写入WsConn，方便随时可取
-	wsconn.Done = make(chan struct{})
-	go wsconn.keepAlive()
-	go wsconn.messageReceiveHandler()
-	go wsconn.messageSendHandler()
-	return wsconn
+	return ws
+}
+
+func createWsConnAsync(ctx context.Context) *WsConn {
+	ctx, interrupt, endpoint := initWsConnBase(ctx)
+	return newManagedWsConn(ctx, interrupt, endpoint)
+}
+
+func replaceGlobalWsConn(newConn *WsConn, ctx context.Context) *WsConn {
+	normalizedCtx := normalizeContext(ctx)
+	wsconnMu.Lock()
+	oldConn := wsconn
+	if contextErr(normalizedCtx) != nil || (newConn != nil && newConn.isClosed()) {
+		wsconnMu.Unlock()
+		if newConn != nil && newConn != oldConn {
+			newConn.Close()
+		}
+		return oldConn
+	}
+	wsconn = newConn
+	wsconnMu.Unlock()
+
+	if oldConn != nil && oldConn != newConn {
+		oldConn.Close()
+	}
+	return newConn
+}
+
+func NewWithContext(ctx context.Context) *WsConn {
+	wsconnNewMu.Lock()
+	defer wsconnNewMu.Unlock()
+
+	ctx = normalizeContext(ctx)
+	newConn := createWsConnFn(ctx)
+	return replaceGlobalWsConn(newConn, ctx)
+}
+
+func NewWithContextAsync(ctx context.Context) *WsConn {
+	wsconnNewMu.Lock()
+	defer wsconnNewMu.Unlock()
+	ctx = normalizeContext(ctx)
+	return replaceGlobalWsConn(createWsConnAsync(ctx), ctx)
 }
 
 func New() *WsConn {
-	return createWsConn()
+	return NewWithContext(context.Background())
+}
+
+func NewAsync() *WsConn {
+	return NewWithContextAsync(context.Background())
 }
 
 func GetWsConn() *WsConn {
+	wsconnMu.RLock()
+	defer wsconnMu.RUnlock()
 	return wsconn
 }

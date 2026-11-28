@@ -1,352 +1,442 @@
 package trace
 
 import (
-	"bytes"
-	"encoding/binary"
-	"log"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
 	"net"
 	"os"
-	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/context"
-	"golang.org/x/net/icmp"
-	"golang.org/x/net/ipv6"
+	"github.com/google/gopacket/layers"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/nxtrace/NTrace-core/trace/internal"
+	"github.com/nxtrace/NTrace-core/util"
 )
 
 type ICMPTracerv6 struct {
 	Config
-	wg                    sync.WaitGroup
-	res                   Result
-	ctx                   context.Context
-	resCh                 chan Hop
-	inflightRequest       map[int]chan Hop
-	inflightRequestRWLock sync.RWMutex
-	icmpListen            net.PacketConn
-	final                 int
-	finalLock             sync.Mutex
-	fetchLock             sync.Mutex
+	wg        sync.WaitGroup
+	res       Result
+	echoID    int
+	pending   map[int]struct{}
+	pendingMu sync.Mutex
+	sentAt    map[int]time.Time
+	sentMu    sync.RWMutex
+	SrcIP     net.IP
+	final     atomic.Int32
+	sem       *semaphore.Weighted
+	matchQ    chan matchTask
+	readyICMP chan struct{}
 }
 
-func (t *ICMPTracerv6) PrintFunc() {
+func (t *ICMPTracerv6) waitAllReady(ctx context.Context) error {
+	return waitProbeListeners(ctx, t.readyICMP)
+}
+
+func (t *ICMPTracerv6) ttlComp(ttl int) bool {
+	return t.res.ttlDisplayComplete(ttl, t.NumMeasurements)
+}
+
+func (t *ICMPTracerv6) PrintFunc(ctx context.Context, cancel context.CancelCauseFunc) {
 	defer t.wg.Done()
-	var ttl = t.Config.BeginHop - 1
+
+	ttl := t.BeginHop - 1
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
-		if t.AsyncPrinter != nil {
-			t.AsyncPrinter(&t.res)
+		nextTTL, stop := advanceStableTracePrint(
+			ctx, &t.res, ttl, t.MaxHops, t.NumMeasurements, &t.final,
+			t.AsyncPrinter, t.RealtimePrinter,
+		)
+		ttl = nextTTL
+		if stop {
+			cancel(errNaturalDone)
+			return
 		}
 
-		// 接收的时候检查一下是不是 3 跳都齐了
-		if len(t.res.Hops)-1 > ttl {
-			if len(t.res.Hops[ttl]) == t.NumMeasurements {
-				if t.RealtimePrinter != nil {
-					t.RealtimePrinter(&t.res, ttl)
-				}
-				ttl++
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
 
-				if ttl == t.final-1 || ttl >= t.MaxHops-1 {
+func (t *ICMPTracerv6) launchTTL(ctx context.Context, cancel context.CancelCauseFunc, s *internal.ICMPSpec, ttl int) {
+	t.wg.Add(1)
+	go func(ttl int) {
+		defer t.wg.Done()
+		defer t.res.markTTLLaunchDoneAndCommit(ctx, ttl, t.NumMeasurements, &t.final)
+		for i := 0; i < t.MaxAttempts; i++ {
+			// 若此 TTL 已完成或 ctx 已取消，则不再发起新的尝试
+			if t.ttlComp(ttl) || ctx.Err() != nil {
+				return
+			}
+
+			if !t.res.markAttemptLaunched(ttl, i, &t.final) {
+				return
+			}
+			t.wg.Add(1)
+			go func(ttl, i int) {
+				defer t.wg.Done()
+				err := t.send(ctx, s, ttl, i)
+				if IsInitializationError(err) {
+					cancel(err)
+					t.res.settleAttempt(ttl, i)
 					return
 				}
+				if err != nil && !errors.Is(err, context.Canceled) {
+					if util.EnvDevMode {
+						panic(err)
+					}
+					fmt.Fprintf(os.Stderr, "send error (ttl=%d, attempt=%d): %v\n", ttl, i, err)
+				}
+				if err != nil {
+					if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+						t.res.addFailedAttempt(Hop{TTL: ttl, Error: err}, &t.final, i, t.NumMeasurements, t.MaxAttempts)
+					} else {
+						t.res.settleAttempt(ttl, i)
+					}
+				}
+			}(ttl, i)
+
+			if i+1 == t.MaxAttempts {
+				return
+			}
+			if !waitForTraceDelay(ctx, time.Millisecond*time.Duration(t.PacketInterval)) {
+				return
 			}
 		}
-		<-time.After(200 * time.Millisecond)
+	}(ttl)
+}
+
+func (t *ICMPTracerv6) initEchoID() {
+	// 设置随机种子
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+
+	// 生成一个 8 位的随机 tag
+	echoIDTag := r.Intn(256)
+
+	// 获取当前进程的 pid
+	pid := os.Getpid()
+
+	// 将随机 tag 编码到高 8 位；将 pid 的低 8 位编码到低 8 位
+	t.echoID = (echoIDTag << 8) | (pid & 0xFF)
+}
+
+func (t *ICMPTracerv6) markPending(seq int) {
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	t.pending[seq] = struct{}{}
+}
+
+func (t *ICMPTracerv6) clearPending(seq int) bool {
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	_, ok := t.pending[seq]
+	delete(t.pending, seq)
+	return ok
+}
+
+func (t *ICMPTracerv6) storeSent(seq int, start time.Time) {
+	t.sentMu.Lock()
+	defer t.sentMu.Unlock()
+	t.sentAt[seq] = start
+}
+
+func (t *ICMPTracerv6) lookupSent(seq int) (start time.Time, ok bool) {
+	t.sentMu.RLock()
+	defer t.sentMu.RUnlock()
+	start, ok = t.sentAt[seq]
+	if !ok {
+		return time.Time{}, false
+	}
+	return start, true
+}
+
+func (t *ICMPTracerv6) dropSent(seq int) {
+	t.sentMu.Lock()
+	defer t.sentMu.Unlock()
+	delete(t.sentAt, seq)
+}
+
+func (t *ICMPTracerv6) addHopWithIndex(peer net.Addr, ttl, i int, rtt time.Duration, mpls []string, response probeResponse) {
+	if f := t.final.Load(); f != -1 && ttl > int(f) {
+		t.res.settleAttempt(ttl, i)
+		return
+	}
+	h := Hop{
+		Success: true,
+		Address: peer,
+		TTL:     ttl,
+		RTT:     rtt,
+		MPLS:    mpls,
+	}
+	t.res.addMatchedHop(h, response, &t.final, i, t.NumMeasurements, t.MaxAttempts, t.Config)
+}
+
+func (t *ICMPTracerv6) matchWorker(ctx context.Context) {
+	defer t.wg.Done()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case task, ok := <-t.matchQ:
+			if !ok {
+				return
+			}
+
+			var start time.Time
+			if !retryTraceProbeLookup(ctx, func() bool {
+				var found bool
+				start, found = t.lookupSent(task.seq)
+				return found
+			}) {
+				continue
+			}
+
+			// 将 task.seq 转为 16 位无符号数
+			u := uint16(task.seq)
+
+			// 高 8 位是 TTL
+			ttl := int((u >> 8) & 0xFF)
+
+			// 低 8 位是索引 i
+			i := int(u & 0xFF)
+
+			if t.clearPending(task.seq) {
+				rtt := task.finish.Sub(start)
+				t.addHopWithIndex(task.peer, ttl, i, rtt, task.mpls, task.response)
+			}
+			t.dropSent(task.seq)
+		}
 	}
 }
 
-func (t *ICMPTracerv6) Execute() (*Result, error) {
-	t.inflightRequestRWLock.Lock()
-	t.inflightRequest = make(map[int]chan Hop)
-	t.inflightRequestRWLock.Unlock()
+func (t *ICMPTracerv6) Execute() (res *Result, err error) {
+	// 初始化 Echo.ID
+	t.initEchoID()
+
+	// 初始化 pending、sentAt 和 matchQ
+	t.pending = make(map[int]struct{})
+	t.sentAt = make(map[int]time.Time)
+	t.matchQ = make(chan matchTask, 60)
+
+	// 创建就绪通道
+	t.readyICMP = make(chan struct{})
 
 	if len(t.res.Hops) > 0 {
-		return &t.res, ErrTracerouteExecuted
+		return &t.res, errTracerouteExecuted
 	}
 
-	var err error
+	// 初始化 res.Hops 和 res.tailDone，并预分配到 MaxHops
+	t.res.Hops = make([][]Hop, t.MaxHops)
+	t.res.tailDone = make([]bool, t.MaxHops)
+	t.res.setGeoWait(t.NumMeasurements)
 
-	t.icmpListen, err = internal.ListenICMP("ip6:58", t.SrcAddr)
-	if err != nil {
+	// 解析并校验用户指定的 IPv6 源地址
+	SrcAddr := net.ParseIP(t.SrcAddr)
+	if t.SrcAddr != "" && !util.IsIPv6(SrcAddr) {
+		return nil, errors.New("invalid IPv6 SrcAddr: " + t.SrcAddr)
+	}
+	var sourceErr error
+	t.SrcIP, sourceErr = resolveProbeSource(ICMPTrace, &t.Config, SrcAddr)
+	if sourceErr != nil {
+		return nil, wrapProbeSetupError(sourceErr)
+	}
+	if t.SrcIP == nil {
+		return nil, errors.New("cannot determine local IPv6 address")
+	}
+
+	s := internal.NewICMPSpec(
+		6,
+		t.ICMPMode,
+		t.echoID,
+		t.SrcIP,
+		t.DstIP,
+	)
+	applyICMPSourceDevice(s, t.OSType, t.SourceDevice)
+	s.FWMark, s.FWMarkSet = t.FWMark, t.FWMarkSet
+
+	closeSpec := sync.OnceFunc(s.Close)
+	defer closeSpec()
+	if err := s.InitICMP(); err != nil {
+		return nil, wrapProbeSetupError(err)
+	}
+
+	sigCtx, stop := traceSignalContext(t.Context)
+	ctx, cancel := context.WithCancelCause(sigCtx)
+	defer stop()
+	defer cancel(nil)
+	t.final.Store(-1)
+
+	workerN := 16
+	for i := 0; i < workerN; i++ {
+		t.wg.Add(1)
+		go t.matchWorker(ctx)
+	}
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+		if err := s.ListenICMP(ctx, t.readyICMP, func(msg internal.ReceivedMessage, finish time.Time, seq int) {
+			t.handleICMPMessage(msg, finish, seq)
+		},
+		); err != nil {
+			cancel(wrapProbeSetupError(err))
+		}
+	}()
+	if err := t.waitAllReady(ctx); err != nil {
+		cancel(err)
+		closeSpec()
+		t.wg.Wait()
 		return &t.res, err
 	}
-	defer t.icmpListen.Close()
-
-	var cancel context.CancelFunc
-	t.ctx, cancel = context.WithCancel(context.Background())
-	defer cancel()
-	t.resCh = make(chan Hop)
-	t.final = -1
-
-	go t.listenICMP()
 	t.wg.Add(1)
-	go t.PrintFunc()
-	for ttl := t.BeginHop; ttl <= t.MaxHops; ttl++ {
-		t.inflightRequestRWLock.Lock()
-		t.inflightRequest[ttl] = make(chan Hop, t.NumMeasurements)
-		t.inflightRequestRWLock.Unlock()
-		if t.final != -1 && ttl > t.final {
-			break
-		}
-		for i := 0; i < t.NumMeasurements; i++ {
-			t.wg.Add(1)
-			go t.send(ttl)
-			<-time.After(time.Millisecond * time.Duration(t.Config.PacketInterval))
-		}
-		<-time.After(time.Millisecond * time.Duration(t.Config.TTLInterval))
-	}
-	// for ttl := t.BeginHop; ttl <= t.MaxHops; ttl++ {
-	// 	if t.final != -1 && ttl > t.final {
-	// 		break
-	// 	}
-	// 	for i := 0; i < t.NumMeasurements; i++ {
-	// 		t.wg.Add(1)
-	// 		go t.send(ttl)
-	// 	}
-	// 	// 一组TTL全部退出（收到应答或者超时终止）以后，再进行下一个TTL的包发送
-	// 	t.wg.Wait()
-	// 	if t.RealtimePrinter != nil {
-	// 		t.RealtimePrinter(&t.res, ttl-1)
-	// 	}
+	go t.PrintFunc(ctx, cancel)
 
-	// 	if t.AsyncPrinter != nil {
-	// 		t.AsyncPrinter(&t.res)
-	// 	}
-	// }
+	t.sem = semaphore.NewWeighted(int64(t.ParallelRequests))
+
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+		// 立即启动 BeginHop 对应的 TTL 组
+		t.launchTTL(ctx, cancel, s, t.BeginHop)
+
+		for ttl := t.BeginHop + 1; ttl <= t.MaxHops; ttl++ {
+			// 之后按 TTLInterval 周期启动后续 TTL 组
+			if !waitForTraceDelay(ctx, time.Millisecond*time.Duration(t.TTLInterval)) {
+				return
+			}
+
+			// 如果到达最终跳，则退出
+			if f := t.final.Load(); f != -1 && ttl > int(f) {
+				t.res.markTTLLaunchDone(ttl)
+				return
+			}
+
+			// 并发启动这个 TTL 的所有测量
+			t.launchTTL(ctx, cancel, s, ttl)
+		}
+	}()
+
+	<-ctx.Done()
+	stop()
 	t.wg.Wait()
-	t.res.reduce(t.final)
-	if t.final != -1 {
-		if t.RealtimePrinter != nil {
-			t.RealtimePrinter(&t.res, t.final-1)
-		}
-	} else {
-		for i := 0; i < t.NumMeasurements; i++ {
-			t.res.add(Hop{
-				Success: false,
-				Address: nil,
-				TTL:     30,
-				RTT:     0,
-				Error:   ErrHopLimitTimeout,
-			})
-		}
-		if t.RealtimePrinter != nil {
-			t.RealtimePrinter(&t.res, t.MaxHops-1)
-		}
-	}
 
+	final := int(t.final.Load())
+	if final == -1 {
+		final = t.MaxHops
+	}
+	t.res.reduce(final)
+
+	if cause := context.Cause(ctx); !errors.Is(cause, errNaturalDone) {
+		return &t.res, cause
+	}
 	return &t.res, nil
 }
 
-func (t *ICMPTracerv6) listenICMP() {
-	lc := NewPacketListener(t.icmpListen, t.ctx)
-	psize = t.Config.PktSize
-	go lc.Start()
-	for {
-		select {
-		case <-t.ctx.Done():
-			return
-		case msg := <-lc.Messages:
-			if msg.N == nil {
-				continue
-			}
-			if msg.Msg[0] == 129 {
-				rm, err := icmp.ParseMessage(58, msg.Msg[:*msg.N])
-				if err != nil {
-					log.Println(err)
-					continue
-				}
+func (t *ICMPTracerv6) handleICMPMessage(msg internal.ReceivedMessage, finish time.Time, seq int) {
+	mpls := extractMPLS(msg, t.DisableMPLS)
 
-				echoReply, ok := rm.Body.(*icmp.Echo)
-
-				if ok {
-					ttl := echoReply.Seq // This is the TTL value
-
-					if ttl > 100 {
-						continue
-					}
-					if msg.Peer.String() == t.DestIP.String() {
-						t.handleICMPMessage(msg, 1, rm.Body.(*icmp.Echo).Data, ttl)
-					}
-				}
-
-			}
-			ttl := int64(binary.BigEndian.Uint16(msg.Msg[54:56]))
-			packetId := strconv.FormatInt(int64(binary.BigEndian.Uint16(msg.Msg[52:54])), 2)
-			if processId, _, err := reverseID(packetId); err == nil {
-				if processId == int64(os.Getpid()&0x7f) {
-					dstip := net.IP(msg.Msg[32:48])
-					// 无效包本地环回包
-					if dstip.String() == "::" {
-						continue
-					}
-					if dstip.Equal(t.DestIP) || dstip.Equal(net.IPv6zero) {
-						// 匹配再继续解析包，否则直接丢弃
-						rm, err := icmp.ParseMessage(58, msg.Msg[:*msg.N])
-						if err != nil {
-							log.Println(err)
-							continue
-						}
-
-						switch rm.Type {
-						case ipv6.ICMPTypeTimeExceeded:
-							t.handleICMPMessage(msg, 0, rm.Body.(*icmp.TimeExceeded).Data, int(ttl))
-						case ipv6.ICMPTypeEchoReply:
-							t.handleICMPMessage(msg, 1, rm.Body.(*icmp.Echo).Data, int(ttl))
-						case ipv6.ICMPTypeDestinationUnreachable:
-							t.handleICMPMessage(msg, 2, rm.Body.(*icmp.DstUnreach).Data, int(ttl))
-						default:
-							// log.Println("received icmp message of unknown type", rm.Type)
-						}
-					}
-				}
-			}
-			// dstip := net.IP(msg.Msg[32:48])
-			// if binary.BigEndian.Uint16(msg.Msg[52:54]) != uint16(os.Getpid()&0xffff) {
-			// 	//	// 如果类型为应答消息，且应答消息包的进程ID与主进程相同时不跳过
-			// 	if binary.BigEndian.Uint16(msg.Msg[52:54]) != 0 {
-			// 		continue
-			// 	} else {
-			// 		if dstip.String() != "::" {
-			// 			continue
-			// 		}
-			// 		if msg.Peer.String() != t.DestIP.String() {
-			// 			continue
-			// 		}
-			// 	}
-			// }
-
-			// if dstip.Equal(t.DestIP) || dstip.Equal(net.IPv6zero) {
-			// 	rm, err := icmp.ParseMessage(58, msg.Msg[:*msg.N])
-			// 	if err != nil {
-			// 		log.Println(err)
-			// 		continue
-			// 	}
-			// 	// log.Println(msg.Peer)
-			// 	switch rm.Type {
-			// 	case ipv6.ICMPTypeTimeExceeded:
-			// 		t.handleICMPMessage(msg, 0, rm.Body.(*icmp.TimeExceeded).Data)
-			// 	case ipv6.ICMPTypeEchoReply:
-			// 		t.handleICMPMessage(msg, 1, rm.Body.(*icmp.Echo).Data)
-			// 	default:
-			// 		// log.Println("received icmp message of unknown type", rm.Type)
-			// 	}
-			// }
-		}
-	}
-
-}
-
-func (t *ICMPTracerv6) handleICMPMessage(msg ReceivedMessage, icmpType int8, data []byte, ttl int) {
-	if icmpType == 2 {
-		if t.DestIP.String() != msg.Peer.String() {
-			return
-		}
-	}
-	t.inflightRequestRWLock.RLock()
-	defer t.inflightRequestRWLock.RUnlock()
-
-	mpls := extractMPLS(msg, data)
-	if _, ok := t.inflightRequest[ttl]; ok {
-		t.inflightRequest[ttl] <- Hop{
-			Success: true,
-			Address: msg.Peer,
-			MPLS:    mpls,
-		}
+	// 非阻塞投递；如果队列已满则直接丢弃该任务
+	select {
+	case t.matchQ <- matchTask{
+		seq: seq, peer: msg.Peer, finish: finish, mpls: mpls, response: probeResponseFromICMP(msg.ICMP),
+	}:
+	default:
+		// 丢弃以避免阻塞抓包循环
 	}
 }
 
-func (t *ICMPTracerv6) send(ttl int) error {
-	defer t.wg.Done()
-	if t.final != -1 && ttl > t.final {
+func (t *ICMPTracerv6) send(ctx context.Context, s *internal.ICMPSpec, ttl, i int) error {
+	if t.ttlComp(ttl) {
+		// 快路径短路：若该 TTL 已完成，直接返回避免竞争信号量与无谓发包
+		t.res.settleAttemptAndCommit(ctx, ttl, i, t.NumMeasurements, &t.final)
 		return nil
 	}
-	//id := gernerateID(ttl)
-	id := gernerateID(0)
 
-	//data := []byte{byte(ttl)}
-	data := []byte{byte(0)}
-	data = append(data, bytes.Repeat([]byte{1}, t.Config.PktSize-5)...)
-	data = append(data, 0x00, 0x00, 0x4f, 0xff)
-
-	icmpHeader := icmp.Message{
-		Type: ipv6.ICMPTypeEchoRequest, Code: 0,
-		Body: &icmp.Echo{
-			ID: id,
-			//Data: []byte("HELLO-R-U-THERE"),
-			Data: data,
-			Seq:  ttl,
-		},
-	}
-
-	p := ipv6.NewPacketConn(t.icmpListen)
-
-	icmpHeader.Body.(*icmp.Echo).Seq = ttl
-	err := p.SetHopLimit(ttl)
-	if err != nil {
+	if err := acquireTraceSemaphore(ctx, t.sem); err != nil {
 		return err
 	}
+	defer t.sem.Release(1)
 
-	wb, err := icmpHeader.Marshal(nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	start := time.Now()
-	if _, err := t.icmpListen.WriteTo(wb, &net.IPAddr{IP: t.DestIP}); err != nil {
-		log.Fatal(err)
-	}
-	if err := t.icmpListen.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		log.Fatal(err)
-	}
-
-	select {
-	case <-t.ctx.Done():
+	if f := t.final.Load(); f != -1 && ttl > int(f) {
+		t.res.settleAttempt(ttl, i)
 		return nil
-	case h := <-t.inflightRequest[ttl]:
-		rtt := time.Since(start)
-		if t.final != -1 && ttl > t.final {
-			return nil
+	}
+
+	if t.ttlComp(ttl) {
+		// 竞态兜底：获取信号量期间可能已完成，再次检查以避免冗余发包
+		t.res.settleAttemptAndCommit(ctx, ttl, i, t.NumMeasurements, &t.final)
+		return nil
+	}
+
+	// 将 TTL 编码到高 8 位；将索引 i 编码到低 8 位
+	seq := (ttl << 8) | (i & 0xFF)
+
+	ipHeader := &layers.IPv6{
+		Version:      6,
+		SrcIP:        t.SrcIP,
+		DstIP:        t.DstIP,
+		NextHeader:   layers.IPProtocolICMPv6,
+		HopLimit:     uint8(ttl),
+		TrafficClass: uint8(t.TOS),
+	}
+
+	icmpHeader := &layers.ICMPv6{
+		TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypeEchoRequest, 0),
+	}
+
+	icmpEcho := &layers.ICMPv6Echo{
+		Identifier: uint16(t.echoID),
+		SeqNumber:  uint16(seq),
+	}
+
+	desiredPayloadSize := resolveProbePayloadSize(ICMPTrace, t.DstIP, t.PktSize, t.RandomPacketSize)
+	payload := make([]byte, desiredPayloadSize)
+
+	if desiredPayloadSize >= 3 {
+		copy(payload[desiredPayloadSize-3:], []byte{'n', 't', 'r'}) // "ntr" 作为标识
+	}
+
+	// 登记 pending，并启动超时守护
+	t.markPending(seq)
+	t.wg.Add(1)
+	go func(seq, ttl, i int) {
+		defer t.wg.Done()
+		if !waitForTraceDelay(ctx, t.Timeout) {
+			_ = t.clearPending(seq)
+			t.res.settleAttempt(ttl, i)
+			return
 		}
-		if addr, ok := h.Address.(*net.IPAddr); ok && addr.IP.Equal(t.DestIP) {
-			t.finalLock.Lock()
-			if t.final == -1 || ttl < t.final {
-				t.final = ttl
-			}
-			t.finalLock.Unlock()
-		} else if addr, ok := h.Address.(*net.TCPAddr); ok && addr.IP.Equal(t.DestIP) {
-			t.finalLock.Lock()
-			if t.final == -1 || ttl < t.final {
-				t.final = ttl
-			}
-			t.finalLock.Unlock()
+		if !t.clearPending(seq) {
+			return
 		}
 
-		h.TTL = ttl
-		h.RTT = rtt
-
-		t.fetchLock.Lock()
-		defer t.fetchLock.Unlock()
-		err := h.fetchIPData(t.Config)
-		if err != nil {
-			return err
-		}
-
-		t.res.add(h)
-
-	case <-time.After(t.Timeout):
-		if t.final != -1 && ttl > t.final {
-			return nil
-		}
-
-		t.res.add(Hop{
+		h := Hop{
 			Success: false,
 			Address: nil,
 			TTL:     ttl,
 			RTT:     0,
-			Error:   ErrHopLimitTimeout,
-		})
-	}
+			Error:   errHopLimitTimeout,
+		}
 
+		t.res.addTimeout(h, &t.final, i, t.NumMeasurements, t.MaxAttempts)
+		t.dropSent(seq)
+	}(seq, ttl, i)
+
+	start, err := s.SendICMP(ctx, ipHeader, icmpHeader, icmpEcho, payload)
+	if err != nil {
+		_ = t.clearPending(seq)
+		return err
+	}
+	t.storeSent(seq, start)
 	return nil
 }

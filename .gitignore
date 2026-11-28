@@ -90,13 +90,18 @@ fabric.properties
 *.iml
 out
 gen
+
 ### Go template
 # Binaries for programs and plugins
 *.exe
 *.exe~
 *.dll
+WinDivert*.sys
 *.so
 *.dylib
+
+# Unignore DLLs under assets/windivert
+!assets/windivert/**/*.dll
 
 # Test binary, built with `go test -c`
 *.test
@@ -163,3 +168,9 @@ Temporary Items
 
 # compile target directory
 dist/
+
+NTrace-core
+
+.gocache
+.gomodcache
+.cache
